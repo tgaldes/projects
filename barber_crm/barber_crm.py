@@ -162,7 +162,6 @@ def parse_appointments(csv_path: Path, target_barber: str) -> List[Appointment]:
 # State persistence
 # -----------------------
 
-STATE_FILE = "last_message_state.json"
 OPTOUT_FILE = "opt_outs.txt"
 MESSAGE_FILE_DEFAULT = "message.txt"
 SENT_LOG_FILE = "sent_log.csv"
@@ -433,6 +432,25 @@ def append_sent_log(path: Path, ts: datetime, phone: str, name: str | None, mess
             w.writerow(["sent_at_iso", "phone", "name", "provider_message_id"])
         w.writerow([ts.isoformat(), phone, name or "", message_id or ""])
 
+def load_sent_log_map(path: Path) -> Dict[str, str]:
+    """
+    Read the sent_log CSV and return a map of phone -> most recent sent_at_iso.
+    """
+    if not path.exists():
+        return {}
+    last: Dict[str, str] = {}
+    with path.open(newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            phone = _normalize_phone(row.get("phone", "") or "")
+            sent_at = row.get("sent_at_iso")
+            if not phone or not sent_at:
+                continue
+            prev = last.get(phone)
+            if not prev or sent_at > prev:
+                last[phone] = sent_at
+    return last
+
 # -----------------------
 # CLI / main flow
 # -----------------------
@@ -455,7 +473,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--provider", choices=["console", "twilio"], default="console", help="SMS provider to use")
     parser.add_argument("--from-number", help="From phone number (E.164). Required for Twilio.")
     parser.add_argument("--message-file", help="Message file name (default: message.txt in csv-dir)")
-    parser.add_argument("--state-file", help="Override state filename (default: last_message_state.json)")
     parser.add_argument("--optout-file", help="Override opt-out filename (default: opt_outs.txt)")
     parser.add_argument("--sent-log-file", help="Override sent log filename (default: sent_log.csv)")
     parser.add_argument("-v", "--verbose", action="count", default=0,
@@ -477,7 +494,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     logger.trace("Parsed arguments: %s", args)
 
     csv_dir = Path(args.csv_dir).expanduser().resolve()
-    state_path = csv_dir / (args.state_file or STATE_FILE)
     optout_path = csv_dir / (args.optout_file or OPTOUT_FILE)
     sent_log_path = csv_dir / (args.sent_log_file or SENT_LOG_FILE)
     message_path = csv_dir / (args.message_file or MESSAGE_FILE_DEFAULT)
@@ -496,8 +512,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 3
 
     histories = build_histories(appts)
-    state = State.load(state_path)
     opt_outs = load_opt_outs(optout_path)
+    # derive last_message_at mapping from sent_log, eliminating separate state file
+    state = State(last_message_at=load_sent_log_map(sent_log_path))
     try:
         message_text = load_message_text(message_path)
     except Exception as e:
@@ -553,11 +570,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             logger.error("❌ Failed to send to %s: %s", cand.phone, info)
 
-    # Save state after loop
-    state.save(state_path)
     logger.info(
-        "Done. Sent %d message(s). State saved to %s. Log at %s.",
-        sent_count, state_path.name, sent_log_path.name,
+        "Done. Sent %d message(s). Log at %s.",
+        sent_count, sent_log_path.name,
     )
     return 0
 
