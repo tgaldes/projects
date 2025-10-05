@@ -11,6 +11,16 @@ import logging
 
 # module-level logger
 logger = logging.getLogger(__name__)
+# add custom TRACE level for very verbose logging (-vvv)
+TRACE_LEVEL_NUM = 5
+logging.addLevelName(TRACE_LEVEL_NUM, "TRACE")
+def trace(self, message, *args, stacklevel: int = 1, **kwargs):
+    """Log 'message' at TRACE level, reporting caller's source line."""
+    if self.isEnabledFor(TRACE_LEVEL_NUM):
+        # adjust stacklevel to account for this wrapper
+        kwargs['stacklevel'] = stacklevel + 1
+        self._log(TRACE_LEVEL_NUM, message, args, **kwargs)
+logging.Logger.trace = trace  # type: ignore
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -83,7 +93,7 @@ HEADER_ALIASES = {
     "customer_name": ["customer_name", "name", "client_name"],
     "customer_email": ["customer_email", "email", "client_email"],
     "customer_phone": ["customer_phone", "phone", "client_phone"],
-    "barber_name": ["staff_name", "barber", "barber_name", "provider"],
+    "barber_name": ["staff_name", "barber", "barber_name", "provider", "staff"],
     "location": ["location", "store_location"],
     "source": ["source", "channel"],
 }
@@ -99,6 +109,7 @@ def _match_header(fieldnames: List[str]) -> Dict[str, str]:
     return out
 
 def parse_appointments(csv_path: Path, target_barber: str) -> List[Appointment]:
+    logger.debug("Parsing CSV %s for barber '%s'", csv_path, target_barber)
     appts: List[Appointment] = []
     with csv_path.open(newline="", encoding="utf-8-sig") as f:
         sniffer = csv.Sniffer()
@@ -109,15 +120,21 @@ def parse_appointments(csv_path: Path, target_barber: str) -> List[Appointment]:
         if not reader.fieldnames:
             raise ValueError(f"No header row detected in {csv_path}")
         header_map = _match_header(reader.fieldnames)
+        logger.debug("Detected CSV header fields: %s", reader.fieldnames)
+        logger.trace("Header mapping: %s", header_map)
+        total_rows = 0
 
         # If some essential columns missing, we’ll still attempt to build rows using whatever we have.
         for row in reader:
+            total_rows += 1
             status = (row.get(header_map.get("status", ""), "") or "").strip().lower()
             if status != "accepted":
+                logger.trace("Skipping row %d: status '%s' not 'accepted'", total_rows, status)
                 continue
 
             barber_name = (row.get(header_map.get("barber_name", ""), "") or "").strip()
             if barber_name.lower() != target_barber.strip().lower():
+                logger.trace("Skipping row %d: barber '%s' does not match target", total_rows, barber_name)
                 continue
 
             appt = Appointment(
@@ -137,6 +154,8 @@ def parse_appointments(csv_path: Path, target_barber: str) -> List[Appointment]:
             # Only consider rows that have a phone number
             if appt.customer_phone:
                 appts.append(appt)
+                logger.trace("Accepted appointment: %s", appt)
+    logger.debug("Processed %d total rows, found %d matching appointments", total_rows, len(appts))
     return appts
 
 # -----------------------
@@ -193,12 +212,14 @@ class CustomerHistory:
     last_created: Optional[datetime]
 
 def build_histories(appts: List[Appointment]) -> Dict[str, CustomerHistory]:
+    logger.debug("Building customer histories from %d appointments", len(appts))
     bucket: Dict[str, List[Appointment]] = {}
     for a in appts:
         if not a.customer_phone:
             continue
         bucket.setdefault(a.customer_phone, []).append(a)
 
+    logger.trace("Grouped visits per customer: %s", {phone: len(rows) for phone, rows in bucket.items()})
     histories: Dict[str, CustomerHistory] = {}
     for phone, rows in bucket.items():
         rows_sorted = sorted(
@@ -215,6 +236,8 @@ def build_histories(appts: List[Appointment]) -> Dict[str, CustomerHistory]:
             last_visit=rows_sorted[0].appointment_start if rows_sorted and rows_sorted[0].appointment_start else None,
             last_created=rows_sorted[0].created_at if rows_sorted and rows_sorted[0].created_at else None,
         )
+    logger.debug("Built %d customer histories", len(histories))
+    logger.trace("Customer histories detail: %s", histories)
     return histories
 
 @dataclass
@@ -271,27 +294,38 @@ def compute_due_candidates(
         (i.e., last_visit > last_messaged_at).
     """
     now = now or datetime.now()
+    logger.debug("Computing due candidates at %s", now.isoformat())
+    logger.debug("Customer histories count: %d, opt-outs count: %d", len(histories), len(opt_outs))
     out: List[Candidate] = []
 
     for phone, hist in histories.items():
+        logger.trace("Evaluating customer %s: %s", phone, hist)
         if phone in opt_outs:
+            logger.trace("Skipping %s: opted out", phone)
             continue
         if not hist.last_visit or len([v for v in hist.visits if v.appointment_start]) < 3:
-            # fewer than 3 visits with timestamps -> not eligible
+            logger.trace("Skipping %s: insufficient visit history (%d visits)", phone, len(hist.visits))
             continue
 
         last_visit = hist.last_visit
         avg_gap = _average_interval(hist.visits)
         if not avg_gap:
+            logger.trace("Skipping %s: unable to compute average gap", phone)
             continue
 
         threshold = avg_gap * 0.8
         if (now - last_visit) < threshold:
+            logger.trace(
+                "Skipping %s: not yet due (%s since last visit < threshold %s)",
+                phone, now - last_visit, threshold
+            )
             continue
 
         last_msg_dt = _iso_to_dt(state.last_message_at.get(phone))
         if last_msg_dt and (last_visit <= last_msg_dt):
-            # Messaged already and no new booking since -> skip
+            logger.trace(
+                "Skipping %s: already messaged at %s and no new visit", phone, last_msg_dt
+            )
             continue
 
         reason_parts = [
@@ -304,6 +338,7 @@ def compute_due_candidates(
             reason_parts.append(f"Last messaged: {last_msg_dt.strftime('%Y-%m-%d %H:%M')}")
             reason_parts.append("Booked since last message: YES" if last_visit > last_msg_dt else "NO")
 
+        reason = " | ".join(reason_parts)
         out.append(
             Candidate(
                 phone=phone,
@@ -311,11 +346,13 @@ def compute_due_candidates(
                 email=hist.email,
                 last_visit=last_visit,
                 last_messaged_at=last_msg_dt,
-                reason=" | ".join(reason_parts),
+                reason=reason,
             )
         )
+        logger.debug("Adding due candidate %s: %s", phone, reason)
 
     # Oldest last_visit first (most overdue)
+    logger.debug("Found %d due candidates", len(out))
     out.sort(key=lambda c: c.last_visit or datetime.min)
     return out
 
@@ -425,9 +462,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="Increase verbosity (use -v, -vv, -vvv)")
     args = parser.parse_args(argv)
 
-    # Configure logging based on verbosity level
-    log_level = {0: logging.WARNING, 1: logging.INFO, 2: logging.DEBUG}.get(min(args.verbose, 2))
-    logging.basicConfig(level=log_level, format="%(asctime)s %(levelname)s: %(message)s")
+    # Configure logging based on verbosity level (supports -v, -vv, -vvv)
+    level_map = {
+        0: logging.WARNING,
+        1: logging.INFO,
+        2: logging.DEBUG,
+        3: TRACE_LEVEL_NUM,
+    }
+    log_level = level_map.get(min(args.verbose, 3))
+    logging.basicConfig(
+        level=log_level,
+        format="%(asctime)s %(levelname)s %(filename)s:%(lineno)d: %(message)s"
+    )
+    logger.trace("Parsed arguments: %s", args)
 
     csv_dir = Path(args.csv_dir).expanduser().resolve()
     state_path = csv_dir / (args.state_file or STATE_FILE)
